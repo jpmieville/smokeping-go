@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SmokePing Go Dashboard</title>
   
-  <!-- Google Fonts -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
-  
-  <!-- uPlot CDN -->
-  <link rel="stylesheet" href="https://unpkg.com/uplot@1.6.31/dist/uPlot.min.css">
-  <script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.min.js"></script>
+  <!-- uPlot, vendored under static/lib and served from this binary via //go:embed.
+       These were previously loaded from unpkg.com, which broke the dashboard in
+       two ways: the script URL used a filename that does not exist in the
+       package (uPlot.min.js -> 404), leaving `uPlot` undefined so no chart could
+       ever render; and a network monitor must keep working when the network it
+       monitors is down. Serving them locally fixes both. -->
+  <link rel="stylesheet" href="lib/uPlot.min.css">
+  <script src="lib/uPlot.iife.min.js"></script>
 
   <style>
     :root {
@@ -36,7 +36,9 @@
     }
 
     body {
-      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      /* System font stack: no webfont download, so the dashboard renders
+         identically with or without internet access. */
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
       background-color: var(--bg-main);
       color: var(--text-main);
       min-height: 100vh;
@@ -205,6 +207,10 @@
       flex-direction: column;
       gap: 1rem;
       box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+      /* Positioning context for the absolutely positioned loading overlay,
+         which is a child of this card rather than of #chart-container so that
+         replacing the chart's contents cannot detach it. */
+      position: relative;
     }
 
     .chart-header {
@@ -375,9 +381,12 @@
         </div>
       </div>
 
-      <div id="chart-container">
-        <div class="loading-overlay" id="loading-overlay">Loading time-series metrics...</div>
-      </div>
+      <!-- The overlay is deliberately a sibling of #chart-container: the chart
+           container's contents are replaced on each render, which would detach
+           the overlay and silently disable the loading indicator. -->
+      <div class="loading-overlay" id="loading-overlay">Loading time-series metrics...</div>
+
+      <div id="chart-container"></div>
     </div>
 
   </main>
@@ -387,6 +396,8 @@
   </footer>
 
   <script>
+    const CHART_HEIGHT = 450;
+
     let uplotInstance = null;
     let targetsList = [];
     let currentTargetID = "";
@@ -397,7 +408,15 @@
     const resToggle = document.getElementById("res-toggle");
     const rangeToggle = document.getElementById("range-toggle");
     const chartContainer = document.getElementById("chart-container");
+
+    // Safe to cache: the overlay is a sibling of #chart-container, so it is not
+    // destroyed when the chart's contents are replaced.
     const loadingOverlay = document.getElementById("loading-overlay");
+
+    function setLoading(active) {
+      if (!loadingOverlay) return;
+      loadingOverlay.classList.toggle("active", active);
+    }
 
     // Init App
     document.addEventListener("DOMContentLoaded", () => {
@@ -435,16 +454,63 @@
         if (uplotInstance) {
           uplotInstance.setSize({
             width: chartContainer.clientWidth,
-            height: 450
+            height: CHART_HEIGHT
           });
         }
       });
     }
 
+    // Renders a message inside the chart card. Used for empty data and for
+    // errors, so a failure is always visible on the page rather than only in the
+    // developer console.
+    function showChartMessage(title, detail, isError) {
+      if (uplotInstance) {
+        uplotInstance.destroy();
+        uplotInstance = null;
+      }
+      chartContainer.innerHTML = "";
+
+      const wrap = document.createElement("div");
+      wrap.style.cssText =
+        "display:flex; flex-direction:column; align-items:center; justify-content:center;" +
+        "height:100%; min-height:400px; gap:0.5rem; text-align:center; padding:1rem;";
+
+      const h = document.createElement("div");
+      h.style.cssText = "font-size:1.1rem; font-weight:600;";
+      h.style.color = isError ? "var(--accent-red)" : "var(--text-main)";
+      h.textContent = title;
+
+      const p = document.createElement("div");
+      p.style.cssText = "font-size:0.85rem; color:var(--text-muted); max-width:46ch;";
+      p.textContent = detail;
+
+      wrap.appendChild(h);
+      wrap.appendChild(p);
+      chartContainer.appendChild(wrap);
+    }
+
+    // Throws on a non-2xx response so callers do not try to read an error body
+    // as if it were data. Previously a 500 returned {"error": ...}, which then
+    // failed deep inside rendering and left the dashboard frozen with no
+    // explanation.
+    async function fetchJSON(url) {
+      const res = await fetch(url, { cache: "no-store" });
+      if (!res.ok) {
+        let detail = "";
+        try {
+          const body = await res.json();
+          detail = body && body.error ? `: ${body.error}` : "";
+        } catch (e) {
+          /* response was not JSON */
+        }
+        throw new Error(`${url} returned HTTP ${res.status}${detail}`);
+      }
+      return res.json();
+    }
+
     async function fetchTargets() {
       try {
-        const res = await fetch("/api/targets");
-        targetsList = await res.json();
+        targetsList = await fetchJSON("/api/targets");
         targetSelect.innerHTML = "";
 
         if (targetsList.length === 0) {
@@ -467,13 +533,15 @@
         loadSeriesData();
       } catch (err) {
         console.error("Failed to load targets:", err);
+        targetSelect.innerHTML = `<option value="">Failed to load targets</option>`;
+        showChartMessage("Could not load the target list", String(err.message || err), true);
       }
     }
 
     async function loadSeriesData() {
       if (!currentTargetID) return;
 
-      loadingOverlay.classList.add("active");
+      setLoading(true);
 
       const targetObj = targetsList.find(t => (t.id || t.ID) === currentTargetID);
       if (targetObj) {
@@ -487,44 +555,52 @@
       const url = `/api/series?target=${encodeURIComponent(currentTargetID)}&res=${currentRes}&start=${encodeURIComponent(start.toISOString())}&end=${encodeURIComponent(end.toISOString())}`;
 
       try {
-        const res = await fetch(url);
-        const seriesData = await res.json();
-
+        const seriesData = await fetchJSON(url);
         renderChart(seriesData);
       } catch (err) {
         console.error("Failed to load series data:", err);
+        showChartMessage("Could not load time-series data", String(err.message || err), true);
       } finally {
-        loadingOverlay.classList.remove("active");
+        setLoading(false);
       }
     }
 
     function renderChart(data) {
-      document.getElementById("stat-points").textContent = data ? data.length : 0;
+      const points = Array.isArray(data) ? data : [];
+      document.getElementById("stat-points").textContent = points.length;
 
-      if (!data || data.length === 0) {
+      if (points.length === 0) {
         document.getElementById("stat-latency").textContent = "N/A";
         document.getElementById("stat-loss").textContent = "N/A";
-        if (uplotInstance) {
-          uplotInstance.destroy();
-          uplotInstance = null;
-        }
-        chartContainer.innerHTML = `
-          <div class="loading-overlay" id="loading-overlay">Loading time-series metrics...</div>
-          <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100%; min-height:400px; color: var(--text-muted); gap: 0.5rem; text-align: center;">
-            <div style="font-size: 1.1rem; font-weight: 600; color: var(--text-main);">No probe metrics collected yet</div>
-            <div style="font-size: 0.85rem;">The ICMP engine collects ping samples every cycle (interval: 60s). Please wait for the first probe cycle to finish.</div>
-          </div>
-        `;
+        showChartMessage(
+          "No probe metrics collected yet",
+          "The ICMP engine collects ping samples once per interval. Wait for the first probe cycle to finish, or widen the selected time range.",
+          false
+        );
         return;
       }
 
-      // Update Latest Stat Cards
-      const latest = data[data.length - 1];
+      // Update the stat cards first. They are plain DOM and need no charting
+      // library, so the latest numbers stay visible even if the graph itself
+      // cannot be drawn.
+      const latest = points[points.length - 1];
       const latestMed = (latest.median_latency / 1e6).toFixed(2);
       const latestLoss = (latest.loss_rate * 100).toFixed(1);
 
       document.getElementById("stat-latency").textContent = `${latestMed} ms`;
       document.getElementById("stat-loss").textContent = `${latestLoss} %`;
+
+      // Without the charting library there is nothing to draw. Say so plainly
+      // instead of throwing on `new uPlot(...)` and leaving an empty card.
+      if (typeof uPlot === "undefined") {
+        showChartMessage(
+          "Charting library failed to load",
+          "lib/uPlot.iife.min.js could not be loaded, so the graph cannot be drawn. " +
+            points.length + " data points were received successfully.",
+          true
+        );
+        return;
+      }
 
       // Extract uPlot data arrays
       // [ xValues, medianValues, maxValues, lossValues ]
@@ -533,7 +609,7 @@
       const maxVals = [];
       const lossVals = [];
 
-      data.forEach(pt => {
+      points.forEach(pt => {
         const ts = Math.floor(new Date(pt.timestamp).getTime() / 1000);
         const medMs = pt.median_latency / 1e6;
         let maxMs = medMs;
@@ -552,9 +628,21 @@
 
       const uPlotData = [xVals, medianVals, maxVals, lossVals];
 
+      // Update the existing chart in place rather than destroying and rebuilding
+      // it on every poll, which caused a visible flicker and discarded the
+      // cursor position. The series, axes and bands are the same shape for every
+      // target and resolution, so only the data needs to change. Scales are
+      // reset (setData's default) so a new time range or resolution re-ranges
+      // the axes correctly. Returning here also avoids building the options
+      // object below just to discard it.
+      if (uplotInstance) {
+        uplotInstance.setData(uPlotData);
+        return;
+      }
+
       const opts = {
         width: chartContainer.clientWidth,
-        height: 450,
+        height: CHART_HEIGHT,
         series: [
           {},
           {
@@ -616,11 +704,7 @@
         }
       };
 
-      if (uplotInstance) {
-        uplotInstance.destroy();
-      }
-
-      chartContainer.innerHTML = `<div class="loading-overlay" id="loading-overlay">Loading time-series metrics...</div>`;
+      chartContainer.innerHTML = "";
       uplotInstance = new uPlot(opts, uPlotData, chartContainer);
     }
   </script>

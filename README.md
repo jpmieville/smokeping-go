@@ -18,7 +18,7 @@ A lightweight, high-performance, pure-Go clone of SmokePing designed for network
   - **Smoke Band Effect** (translucent red shading representing latency variation up to Max RTT).
   - **Packet Loss Rate** (translucent red vertical bars on a secondary 0–100% Y-axis).
   - **Auto-refresh**: Automatic polling every 10 seconds.
-- **Single-Binary Deployment**: Static web assets embedded directly into the Go executable via `//go:embed`.
+- **Single-Binary, Fully Offline Deployment**: Every static asset, including uPlot itself (vendored under `internal/web/static/lib`), is embedded into the Go executable via `//go:embed`. The dashboard loads nothing from a CDN, so it keeps working when the network being monitored is down.
 
 ---
 
@@ -46,8 +46,12 @@ smokeping-go/
 │   └── web/
 │       ├── server.go                  # HTTP Web API router & static handler
 │       ├── server_test.go             # HTTP endpoint unit tests
+│       ├── assets_test.go             # Embedded/vendored asset regression tests
 │       └── static/
-│           └── index.html             # Modern uPlot dark mode web interface
+│           ├── index.html             # Modern uPlot dark mode web interface
+│           └── lib/                   # Vendored uPlot (no CDN, works offline)
+│               ├── uPlot.iife.min.js
+│               └── uPlot.min.css
 └── README.md
 ```
 
