@@ -1,0 +1,628 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SmokePing Go Dashboard</title>
+  
+  <!-- Google Fonts -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
+  
+  <!-- uPlot CDN -->
+  <link rel="stylesheet" href="https://unpkg.com/uplot@1.6.31/dist/uPlot.min.css">
+  <script src="https://unpkg.com/uplot@1.6.31/dist/uPlot.min.js"></script>
+
+  <style>
+    :root {
+      --bg-main: #0b0f19;
+      --bg-card: #151c2c;
+      --bg-card-hover: #1e293b;
+      --border-color: #26334d;
+      --text-main: #f8fafc;
+      --text-muted: #94a3b8;
+      --accent-cyan: #38bdf8;
+      --accent-red: #ef4444;
+      --accent-pink: #f43f5e;
+      --accent-indigo: #6366f1;
+      --accent-green: #10b981;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: var(--bg-main);
+      color: var(--text-main);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+
+    header {
+      background: rgba(21, 28, 44, 0.8);
+      backdrop-filter: blur(12px);
+      border-bottom: 1px solid var(--border-color);
+      padding: 1rem 2rem;
+      position: sticky;
+      top: 0;
+      z-index: 50;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      background: linear-gradient(135deg, var(--accent-cyan), var(--accent-indigo));
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      color: #fff;
+      box-shadow: 0 0 15px rgba(56, 189, 248, 0.4);
+    }
+
+    .brand-title {
+      font-size: 1.25rem;
+      font-weight: 700;
+      background: linear-gradient(90deg, #ffffff, var(--accent-cyan));
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .container {
+      max-width: 1400px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 2rem;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      gap: 1.5rem;
+    }
+
+    .controls-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-color);
+      border-radius: 12px;
+      padding: 1.25rem 1.5rem;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem;
+    }
+
+    .control-group {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+
+    label {
+      font-size: 0.875rem;
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+
+    select, button {
+      background: var(--bg-main);
+      color: var(--text-main);
+      border: 1px solid var(--border-color);
+      border-radius: 8px;
+      padding: 0.5rem 1rem;
+      font-size: 0.875rem;
+      font-family: inherit;
+      outline: none;
+      transition: all 0.2s ease;
+      cursor: pointer;
+    }
+
+    select:hover, button:hover {
+      border-color: var(--accent-cyan);
+    }
+
+    select:focus, button:focus {
+      border-color: var(--accent-cyan);
+      box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.25);
+    }
+
+    .btn-group {
+      display: flex;
+      background: var(--bg-main);
+      padding: 3px;
+      border-radius: 8px;
+      border: 1px solid var(--border-color);
+    }
+
+    .btn-group button {
+      border: none;
+      background: transparent;
+      border-radius: 6px;
+      padding: 0.4rem 0.875rem;
+      color: var(--text-muted);
+    }
+
+    .btn-group button.active {
+      background: var(--accent-indigo);
+      color: #fff;
+      font-weight: 600;
+    }
+
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 1.25rem;
+    }
+
+    .stat-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-color);
+      border-radius: 12px;
+      padding: 1.25rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.5rem;
+    }
+
+    .stat-label {
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+
+    .stat-value {
+      font-size: 1.75rem;
+      font-weight: 700;
+      color: #ffffff;
+    }
+
+    .stat-sub {
+      font-size: 0.75rem;
+      color: var(--accent-green);
+    }
+
+    .chart-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-color);
+      border-radius: 12px;
+      padding: 1.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1rem;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.3);
+    }
+
+    .chart-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .chart-title {
+      font-size: 1.1rem;
+      font-weight: 600;
+    }
+
+    .chart-legend {
+      display: flex;
+      gap: 1.25rem;
+      font-size: 0.85rem;
+    }
+
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+
+    .legend-color {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+    }
+
+    #chart-container {
+      width: 100%;
+      min-height: 450px;
+      position: relative;
+    }
+
+    .uplot {
+      font-family: inherit !important;
+    }
+
+    .u-legend {
+      color: var(--text-main) !important;
+    }
+
+    .u-label {
+      fill: var(--text-muted) !important;
+    }
+
+    .loading-overlay {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      background: rgba(21, 28, 44, 0.75);
+      backdrop-filter: blur(4px);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 8px;
+      font-weight: 500;
+      color: var(--accent-cyan);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease;
+    }
+
+    .loading-overlay.active {
+      opacity: 1;
+      pointer-events: auto;
+    }
+
+    footer {
+      border-top: 1px solid var(--border-color);
+      padding: 1rem;
+      text-align: center;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+      margin-top: auto;
+    }
+  </style>
+</head>
+<body>
+
+  <header>
+    <div class="brand">
+      <div class="brand-icon">SP</div>
+      <div class="brand-title">SmokePing Go</div>
+    </div>
+    <div style="display: flex; align-items: center; gap: 0.5rem;">
+      <span style="width: 8px; height: 8px; border-radius: 50%; background-color: var(--accent-green);"></span>
+      <span style="font-size: 0.85rem; color: var(--text-muted);">Engine Running</span>
+    </div>
+  </header>
+
+  <main class="container">
+
+    <!-- Controls Bar -->
+    <div class="controls-card">
+      <div class="control-group">
+        <label for="target-select">Target:</label>
+        <select id="target-select">
+          <option value="">Loading targets...</option>
+        </select>
+      </div>
+
+      <div class="control-group">
+        <label>Resolution:</label>
+        <div class="btn-group" id="res-toggle">
+          <button data-res="raw" class="active">Raw (1m)</button>
+          <button data-res="hourly">Hourly RRA</button>
+        </div>
+      </div>
+
+      <div class="control-group">
+        <label>Time Range:</label>
+        <div class="btn-group" id="range-toggle">
+          <button data-hours="1">1h</button>
+          <button data-hours="6">6h</button>
+          <button data-hours="24" class="active">24h</button>
+          <button data-hours="168">7d</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Summary Stats -->
+    <div class="stats-grid">
+      <div class="stat-card">
+        <div class="stat-label">Target Name</div>
+        <div class="stat-value" id="stat-target-name">-</div>
+        <div class="stat-sub" id="stat-target-addr" style="color: var(--text-muted);">-</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Latest Median Latency</div>
+        <div class="stat-value" id="stat-latency" style="color: var(--accent-cyan);">- ms</div>
+        <div class="stat-sub">RTT Median</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Latest Packet Loss</div>
+        <div class="stat-value" id="stat-loss" style="color: var(--accent-red);">- %</div>
+        <div class="stat-sub">Loss Rate</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">Data Points</div>
+        <div class="stat-value" id="stat-points">-</div>
+        <div class="stat-sub">Total Rendered</div>
+      </div>
+    </div>
+
+    <!-- Chart Container -->
+    <div class="chart-card">
+      <div class="chart-header">
+        <div class="chart-title">Network Latency & Packet Loss</div>
+        <div class="chart-legend">
+          <div class="legend-item">
+            <div class="legend-color" style="background: var(--accent-cyan);"></div>
+            <span>Median Latency</span>
+          </div>
+          <div class="legend-item">
+            <div class="legend-color" style="background: rgba(244, 63, 94, 0.4);"></div>
+            <span>Smoke (Max Band)</span>
+          </div>
+          <div class="legend-item">
+            <div class="legend-color" style="background: rgba(239, 68, 68, 0.7);"></div>
+            <span>Packet Loss %</span>
+          </div>
+        </div>
+      </div>
+
+      <div id="chart-container">
+        <div class="loading-overlay" id="loading-overlay">Loading time-series metrics...</div>
+      </div>
+    </div>
+
+  </main>
+
+  <footer>
+    SmokePing Go Pure-Go Clone &bull; Powered by BBolt & uPlot
+  </footer>
+
+  <script>
+    let uplotInstance = null;
+    let targetsList = [];
+    let currentTargetID = "";
+    let currentRes = "raw";
+    let currentHours = 24;
+
+    const targetSelect = document.getElementById("target-select");
+    const resToggle = document.getElementById("res-toggle");
+    const rangeToggle = document.getElementById("range-toggle");
+    const chartContainer = document.getElementById("chart-container");
+    const loadingOverlay = document.getElementById("loading-overlay");
+
+    // Init App
+    document.addEventListener("DOMContentLoaded", () => {
+      fetchTargets();
+      setupEventListeners();
+      // Auto-refresh metrics every 10 seconds
+      setInterval(loadSeriesData, 10000);
+    });
+
+    function setupEventListeners() {
+      targetSelect.addEventListener("change", (e) => {
+        currentTargetID = e.target.value;
+        loadSeriesData();
+      });
+
+      resToggle.addEventListener("click", (e) => {
+        if (e.target.tagName === "BUTTON") {
+          Array.from(resToggle.children).forEach(btn => btn.classList.remove("active"));
+          e.target.classList.add("active");
+          currentRes = e.target.dataset.res;
+          loadSeriesData();
+        }
+      });
+
+      rangeToggle.addEventListener("click", (e) => {
+        if (e.target.tagName === "BUTTON") {
+          Array.from(rangeToggle.children).forEach(btn => btn.classList.remove("active"));
+          e.target.classList.add("active");
+          currentHours = parseInt(e.target.dataset.hours, 10);
+          loadSeriesData();
+        }
+      });
+
+      window.addEventListener("resize", () => {
+        if (uplotInstance) {
+          uplotInstance.setSize({
+            width: chartContainer.clientWidth,
+            height: 450
+          });
+        }
+      });
+    }
+
+    async function fetchTargets() {
+      try {
+        const res = await fetch("/api/targets");
+        targetsList = await res.json();
+        targetSelect.innerHTML = "";
+
+        if (targetsList.length === 0) {
+          targetSelect.innerHTML = `<option value="">No targets configured</option>`;
+          return;
+        }
+
+        targetsList.forEach(target => {
+          const id = target.id || target.ID || "";
+          const name = target.name || target.Name || id;
+          const address = target.address || target.Address || "";
+          const opt = document.createElement("option");
+          opt.value = id;
+          opt.textContent = `${name} (${address})`;
+          targetSelect.appendChild(opt);
+        });
+
+        const firstTarget = targetsList[0];
+        currentTargetID = firstTarget ? (firstTarget.id || firstTarget.ID) : "";
+        loadSeriesData();
+      } catch (err) {
+        console.error("Failed to load targets:", err);
+      }
+    }
+
+    async function loadSeriesData() {
+      if (!currentTargetID) return;
+
+      loadingOverlay.classList.add("active");
+
+      const targetObj = targetsList.find(t => (t.id || t.ID) === currentTargetID);
+      if (targetObj) {
+        document.getElementById("stat-target-name").textContent = targetObj.name || targetObj.Name || "";
+        document.getElementById("stat-target-addr").textContent = targetObj.address || targetObj.Address || "";
+      }
+
+      const end = new Date();
+      const start = new Date(end.getTime() - currentHours * 60 * 60 * 1000);
+
+      const url = `/api/series?target=${encodeURIComponent(currentTargetID)}&res=${currentRes}&start=${encodeURIComponent(start.toISOString())}&end=${encodeURIComponent(end.toISOString())}`;
+
+      try {
+        const res = await fetch(url);
+        const seriesData = await res.json();
+
+        renderChart(seriesData);
+      } catch (err) {
+        console.error("Failed to load series data:", err);
+      } finally {
+        loadingOverlay.classList.remove("active");
+      }
+    }
+
+    function renderChart(data) {
+      document.getElementById("stat-points").textContent = data ? data.length : 0;
+
+      if (!data || data.length === 0) {
+        document.getElementById("stat-latency").textContent = "N/A";
+        document.getElementById("stat-loss").textContent = "N/A";
+        if (uplotInstance) {
+          uplotInstance.destroy();
+          uplotInstance = null;
+        }
+        chartContainer.innerHTML = `
+          <div class="loading-overlay" id="loading-overlay">Loading time-series metrics...</div>
+          <div style="display:flex; flex-direction:column; align-items:center; justify-content:center; height:100%; min-height:400px; color: var(--text-muted); gap: 0.5rem; text-align: center;">
+            <div style="font-size: 1.1rem; font-weight: 600; color: var(--text-main);">No probe metrics collected yet</div>
+            <div style="font-size: 0.85rem;">The ICMP engine collects ping samples every cycle (interval: 60s). Please wait for the first probe cycle to finish.</div>
+          </div>
+        `;
+        return;
+      }
+
+      // Update Latest Stat Cards
+      const latest = data[data.length - 1];
+      const latestMed = (latest.median_latency / 1e6).toFixed(2);
+      const latestLoss = (latest.loss_rate * 100).toFixed(1);
+
+      document.getElementById("stat-latency").textContent = `${latestMed} ms`;
+      document.getElementById("stat-loss").textContent = `${latestLoss} %`;
+
+      // Extract uPlot data arrays
+      // [ xValues, medianValues, maxValues, lossValues ]
+      const xVals = [];
+      const medianVals = [];
+      const maxVals = [];
+      const lossVals = [];
+
+      data.forEach(pt => {
+        const ts = Math.floor(new Date(pt.timestamp).getTime() / 1000);
+        const medMs = pt.median_latency / 1e6;
+        let maxMs = medMs;
+
+        if (pt.latencies && pt.latencies.length > 0) {
+          maxMs = pt.latencies[pt.latencies.length - 1] / 1e6;
+        }
+
+        const lossPct = pt.loss_rate * 100;
+
+        xVals.push(ts);
+        medianVals.push(medMs);
+        maxVals.push(maxMs);
+        lossVals.push(lossPct);
+      });
+
+      const uPlotData = [xVals, medianVals, maxVals, lossVals];
+
+      const opts = {
+        width: chartContainer.clientWidth,
+        height: 450,
+        series: [
+          {},
+          {
+            label: "Median RTT",
+            stroke: "#38bdf8",
+            width: 2,
+            scale: "ms",
+            value: (self, rawValue) => rawValue == null ? "N/A" : rawValue.toFixed(2) + " ms"
+          },
+          {
+            label: "Max RTT (Smoke)",
+            stroke: "rgba(244, 63, 94, 0.5)",
+            width: 1,
+            scale: "ms",
+            value: (self, rawValue) => rawValue == null ? "N/A" : rawValue.toFixed(2) + " ms"
+          },
+          {
+            label: "Packet Loss",
+            stroke: "rgba(239, 68, 68, 0.8)",
+            fill: "rgba(239, 68, 68, 0.35)",
+            scale: "%",
+            paths: uPlot.paths.bars ? uPlot.paths.bars({ size: [0.6, 100] }) : undefined,
+            value: (self, rawValue) => rawValue == null ? "N/A" : rawValue.toFixed(1) + "%"
+          }
+        ],
+        bands: [
+          {
+            series: [2, 1], // Smoke effect: translucent band between Max RTT (2) and Median RTT (1)
+            fill: "rgba(244, 63, 94, 0.25)"
+          }
+        ],
+        axes: [
+          {
+            scale: "x",
+            grid: { stroke: "rgba(255, 255, 255, 0.08)" },
+            ticks: { stroke: "rgba(255, 255, 255, 0.2)" }
+          },
+          {
+            scale: "ms",
+            label: "Latency (ms)",
+            grid: { stroke: "rgba(255, 255, 255, 0.08)" },
+            ticks: { stroke: "rgba(255, 255, 255, 0.2)" },
+            size: 65
+          },
+          {
+            scale: "%",
+            side: 1,
+            label: "Packet Loss (%)",
+            range: [0, 100],
+            grid: { show: false },
+            ticks: { stroke: "rgba(255, 255, 255, 0.2)" },
+            size: 65
+          }
+        ],
+        scales: {
+          x: { time: true },
+          ms: { auto: true },
+          "%": { range: [0, 100] }
+        }
+      };
+
+      if (uplotInstance) {
+        uplotInstance.destroy();
+      }
+
+      chartContainer.innerHTML = `<div class="loading-overlay" id="loading-overlay">Loading time-series metrics...</div>`;
+      uplotInstance = new uPlot(opts, uPlotData, chartContainer);
+    }
+  </script>
+</body>
+</html>

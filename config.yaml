@@ -1,0 +1,24 @@
+# SmokePing Go Configuration File
+
+global:
+  interval: 60s
+  ping_count: 20
+  raw_capacity: 3600
+  hourly_capacity: 8760
+
+targets:
+  - id: google-dns
+    name: "Google Primary DNS"
+    address: "8.8.8.8"
+
+  - id: cloudflare-dns
+    name: "Cloudflare DNS"
+    address: "1.1.1.1"
+
+  - id: quad9-dns
+    name: "Quad9 DNS"
+    address: "9.9.9.9"
+
+  - id: local-gateway
+    name: "Local Gateway"
+    address: "192.168.1.1"
