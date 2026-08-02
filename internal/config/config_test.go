@@ -166,4 +166,3 @@ func TestLoadRootConfig(t *testing.T) {
 		t.Errorf("expected targets in root config.yaml")
 	}
 }
-

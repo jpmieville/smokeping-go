@@ -1,11 +1,14 @@
 package probe
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"net"
-	"os"
 	"sort"
 	"sync"
 	"time"
@@ -19,6 +22,33 @@ import (
 
 // DefaultPingInterval is the default delay between pings in a burst.
 const DefaultPingInterval = 100 * time.Millisecond
+
+const (
+	// protocolICMP and protocolIPv6ICMP are the IANA protocol numbers used when
+	// parsing received messages. They mirror golang.org/x/net/internal/iana,
+	// which cannot be imported directly because it is an internal package.
+	protocolICMP     = 1
+	protocolIPv6ICMP = 58
+
+	// tokenLen is the size of the random per-packet token embedded at the start
+	// of every echo payload. RFC 792 requires an echo reply to return the data
+	// field verbatim, so the token lets us prove a reply belongs to the exact
+	// request we sent rather than merely sharing an ID and sequence number.
+	tokenLen = 8
+
+	// payloadSize matches the conventional ping/fping data length of 56 bytes
+	// (yielding the familiar 64-byte ICMP message), so latencies measured here
+	// are comparable with the system tools and with upstream SmokePing.
+	payloadSize = 56
+
+	// readBufferSize bounds a single received ICMP message.
+	readBufferSize = 1500
+
+	// socketRetryInterval throttles how often a failed socket open is retried.
+	// Caching a failure forever would permanently wedge the daemon after a
+	// single transient error, while retrying on every ping would flood the log.
+	socketRetryInterval = 5 * time.Minute
+)
 
 // ProbeResult contains the statistical results of a ping burst for a target.
 type ProbeResult struct {
@@ -44,24 +74,366 @@ func CalculateMedian(latencies []time.Duration) time.Duration {
 	return (latencies[n/2-1] + latencies[n/2]) / 2
 }
 
-// PingTarget sends a burst of ICMP Echo Requests to the specified target.
-// It supports both IPv4 (ip4:icmp) and IPv6 (ip6:ipv6-icmp) with fallback to unprivileged sockets.
-func PingTarget(target config.Target, count int, timeout time.Duration) (*ProbeResult, error) {
-	if count <= 0 {
-		return nil, errors.New("ping count must be greater than 0")
+// reply carries the arrival time of a matched echo reply back to the goroutine
+// waiting on it. Only the receive timestamp is shared: the send timestamp stays
+// on the sender's stack, which keeps it out of memory shared with the reader
+// goroutine and yields a more accurate round-trip time.
+type reply struct {
+	recvAt time.Time
+}
+
+// inflight tracks a single outstanding echo request.
+//
+// Every field is populated before the struct is published into socket.pending
+// under socket.mu and is never mutated afterwards. That discipline is what
+// makes it safe for the reader goroutine to read dstIP and token after a
+// mutex-protected map lookup.
+type inflight struct {
+	dstIP net.IP
+	token [tokenLen]byte
+	// ch is buffered so the reader never blocks delivering a reply to a waiter
+	// that has already timed out and stopped listening.
+	ch chan reply
+}
+
+// dispatchResult explains why a received packet was or was not matched to an
+// outstanding request. It exists primarily so tests can assert on the precise
+// reason a packet was rejected.
+type dispatchResult int
+
+const (
+	dispatchMatched dispatchResult = iota
+	dispatchBadParse
+	dispatchWrongType
+	dispatchWrongID
+	dispatchUnknownSeq
+	dispatchSrcMismatch
+	dispatchTokenMismatch
+	dispatchBadPeer
+)
+
+func (d dispatchResult) String() string {
+	switch d {
+	case dispatchMatched:
+		return "matched"
+	case dispatchBadParse:
+		return "bad-parse"
+	case dispatchWrongType:
+		return "wrong-type"
+	case dispatchWrongID:
+		return "wrong-id"
+	case dispatchUnknownSeq:
+		return "unknown-seq"
+	case dispatchSrcMismatch:
+		return "source-mismatch"
+	case dispatchTokenMismatch:
+		return "token-mismatch"
+	case dispatchBadPeer:
+		return "bad-peer"
+	default:
+		return "unknown"
+	}
+}
+
+// socket owns one ICMP socket for a single address family, shared by every
+// target of that family, plus the reader goroutine that demultiplexes replies.
+//
+// A raw socket receives a copy of *all* ICMP traffic reaching the host, so
+// replies must be matched carefully: on a raw socket by echo ID, sequence
+// number, source address and payload token; on an unprivileged socket the
+// kernel already demultiplexes by socket, but the sequence number, source
+// address and token still disambiguate between our own concurrent targets.
+type socket struct {
+	conn *icmp.PacketConn
+	// isUDP reports whether this is an unprivileged datagram ICMP socket. The
+	// Linux kernel rewrites the echo ID on such sockets to the socket's port
+	// number, so echoID must NOT be used to filter replies when isUDP is set:
+	// doing so would reject every reply and report 100% packet loss.
+	isUDP     bool
+	echoID    int
+	protoNum  int
+	echoType  icmp.Type
+	replyType icmp.Type
+
+	mu sync.Mutex
+	// seq is a single counter shared by every target on this socket, so no two
+	// outstanding requests ever carry the same sequence number. This is what
+	// structurally prevents one target's reply from being attributed to
+	// another, which happened when each burst restarted numbering at 1.
+	seq     uint16
+	pending map[uint16]*inflight
+
+	closeOnce sync.Once
+	done      chan struct{}
+	readerWG  sync.WaitGroup
+}
+
+// register allocates a globally unique sequence number and records an
+// outstanding request for it. The caller must invoke forget when it stops
+// waiting for the reply.
+func (s *socket) register(dstIP net.IP, token [tokenLen]byte) (uint16, *inflight) {
+	entry := &inflight{
+		dstIP: dstIP,
+		token: token,
+		ch:    make(chan reply, 1),
 	}
 
-	ip := net.ParseIP(target.Address)
-	if ip == nil {
-		addrs, err := net.LookupIP(target.Address)
-		if err != nil || len(addrs) == 0 {
-			return nil, fmt.Errorf("failed to resolve target address %q: %w", target.Address, err)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	// Skip over any sequence number still awaiting a reply, so a new request can
+	// never displace a live one. Probing at most len(pending)+1 candidates is
+	// enough to find a free slot whenever one exists, and it guarantees
+	// termination. The counter only wraps after 65536 requests, so in practice
+	// this exits on the first iteration.
+	for i := 0; i <= len(s.pending); i++ {
+		s.seq++
+		if _, live := s.pending[s.seq]; !live {
+			break
 		}
-		ip = addrs[0]
 	}
 
-	isIPv6 := ip.To4() == nil
+	seq := s.seq
+	s.pending[seq] = entry
 
+	return seq, entry
+}
+
+// forget removes an outstanding request, typically after a timeout. The entry is
+// matched by identity so that a late abandonment cannot delete a newer request
+// that has since been allocated the same sequence number.
+func (s *socket) forget(seq uint16, entry *inflight) {
+	s.mu.Lock()
+	if s.pending[seq] == entry {
+		delete(s.pending, seq)
+	}
+	s.mu.Unlock()
+}
+
+// handlePacket validates a received ICMP message and, if it matches an
+// outstanding request, delivers the receive timestamp to the waiting goroutine.
+//
+// It deliberately touches no socket I/O so it can be exercised in tests without
+// any socket privileges. A packet that fails validation must never remove a
+// pending entry: rejecting a foreign or stale datagram has to leave the
+// legitimate request still waiting for its own reply.
+func (s *socket) handlePacket(peer net.Addr, b []byte, recvAt time.Time) dispatchResult {
+	peerIP, ok := addrIP(peer)
+	if !ok {
+		return dispatchBadPeer
+	}
+
+	msg, err := icmp.ParseMessage(s.protoNum, b)
+	if err != nil {
+		return dispatchBadParse
+	}
+
+	if msg.Type != s.replyType {
+		return dispatchWrongType
+	}
+
+	echo, ok := msg.Body.(*icmp.Echo)
+	if !ok {
+		return dispatchWrongType
+	}
+
+	// The kernel rewrites the ID on unprivileged sockets, so it is only a
+	// meaningful filter on raw sockets.
+	if !s.isUDP && echo.ID != s.echoID {
+		return dispatchWrongID
+	}
+
+	seq := uint16(echo.Seq)
+
+	s.mu.Lock()
+	entry, found := s.pending[seq]
+	if !found {
+		s.mu.Unlock()
+		return dispatchUnknownSeq
+	}
+
+	// net.IP.Equal treats a 4-byte IPv4 address and its 16-byte IPv4-in-IPv6
+	// form as equal, which matters because the peer address is commonly 4-byte
+	// while a parsed target address is 16-byte.
+	if !entry.dstIP.Equal(peerIP) {
+		s.mu.Unlock()
+		return dispatchSrcMismatch
+	}
+
+	if !bytes.HasPrefix(echo.Data, entry.token[:]) {
+		s.mu.Unlock()
+		return dispatchTokenMismatch
+	}
+
+	delete(s.pending, seq)
+	s.mu.Unlock()
+
+	// Non-blocking by construction: ch is buffered and each entry is delivered
+	// at most once because it was just removed from the pending map.
+	entry.ch <- reply{recvAt: recvAt}
+
+	return dispatchMatched
+}
+
+// readLoop demultiplexes inbound ICMP messages until the socket is closed.
+func (s *socket) readLoop() {
+	defer s.readerWG.Done()
+
+	buf := make([]byte, readBufferSize)
+	consecutiveErrors := 0
+
+	for {
+		n, peer, err := s.conn.ReadFrom(buf)
+		if err != nil {
+			select {
+			case <-s.done:
+				return
+			default:
+			}
+			if errors.Is(err, net.ErrClosed) {
+				return
+			}
+
+			// Back off briefly so a persistently failing read cannot spin at
+			// 100% CPU.
+			consecutiveErrors++
+			if consecutiveErrors <= 3 {
+				log.Printf("[Probe] ICMP read error: %v", err)
+			}
+			select {
+			case <-s.done:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+			continue
+		}
+
+		consecutiveErrors = 0
+		s.handlePacket(peer, buf[:n], time.Now())
+	}
+}
+
+// close wakes every waiter, shuts the socket down and waits for the reader
+// goroutine to exit. It is safe to call more than once.
+func (s *socket) close() error {
+	var err error
+	s.closeOnce.Do(func() {
+		// Wake waiters first so none of them block for a full timeout, then
+		// close the connection to unblock the reader.
+		close(s.done)
+		err = s.conn.Close()
+		s.readerWG.Wait()
+	})
+	return err
+}
+
+// addrIP extracts the IP address from the peer address returned by ReadFrom.
+// Raw sockets yield a *net.IPAddr and unprivileged datagram sockets a
+// *net.UDPAddr.
+func addrIP(addr net.Addr) (net.IP, bool) {
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		if a == nil || a.IP == nil {
+			return nil, false
+		}
+		return a.IP, true
+	case *net.IPAddr:
+		if a == nil || a.IP == nil {
+			return nil, false
+		}
+		return a.IP, true
+	default:
+		return nil, false
+	}
+}
+
+// Prober sends ICMP echo bursts. It holds at most one socket per address
+// family, shared by all targets, and is safe for concurrent use.
+//
+// Sharing a socket (rather than opening one per burst as an earlier
+// implementation did) is what makes correct reply demultiplexing possible: a
+// single sequence counter guarantees outstanding requests are distinguishable,
+// and a single reader goroutine can validate each reply against the request it
+// claims to answer.
+type Prober struct {
+	mu      sync.Mutex
+	sockets map[bool]*socket // keyed by isIPv6
+	lastErr map[bool]error
+	lastTry map[bool]time.Time
+	closed  bool
+}
+
+// NewProber returns a Prober with no sockets open; sockets are created lazily
+// on first use for each address family.
+func NewProber() *Prober {
+	return &Prober{
+		sockets: make(map[bool]*socket),
+		lastErr: make(map[bool]error),
+		lastTry: make(map[bool]time.Time),
+	}
+}
+
+// Close releases every socket held by the Prober.
+func (p *Prober) Close() error {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return nil
+	}
+	p.closed = true
+	socks := make([]*socket, 0, len(p.sockets))
+	for _, s := range p.sockets {
+		socks = append(socks, s)
+	}
+	p.sockets = make(map[bool]*socket)
+	p.mu.Unlock()
+
+	var firstErr error
+	for _, s := range socks {
+		if err := s.close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// socketFor returns the shared socket for the given address family, opening it
+// on first use. A failed open is remembered for socketRetryInterval so that a
+// permanent condition (such as a missing CAP_NET_RAW capability) does not flood
+// the log, while a transient one still recovers.
+func (p *Prober) socketFor(isIPv6 bool) (*socket, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if p.closed {
+		return nil, errors.New("prober is closed")
+	}
+
+	if s, ok := p.sockets[isIPv6]; ok {
+		return s, nil
+	}
+
+	if err, ok := p.lastErr[isIPv6]; ok && time.Since(p.lastTry[isIPv6]) < socketRetryInterval {
+		return nil, err
+	}
+
+	s, err := openSocket(isIPv6)
+	if err != nil {
+		p.lastErr[isIPv6] = err
+		p.lastTry[isIPv6] = time.Now()
+		return nil, err
+	}
+
+	delete(p.lastErr, isIPv6)
+	delete(p.lastTry, isIPv6)
+	p.sockets[isIPv6] = s
+
+	return s, nil
+}
+
+// openSocket creates an ICMP socket for one address family, preferring a raw
+// socket and falling back to an unprivileged datagram socket.
+func openSocket(isIPv6 bool) (*socket, error) {
 	var (
 		netProto   string
 		udpProto   string
@@ -77,132 +449,223 @@ func PingTarget(target config.Target, count int, timeout time.Duration) (*ProbeR
 		listenAddr = "::"
 		echoType = ipv6.ICMPTypeEchoRequest
 		replyType = ipv6.ICMPTypeEchoReply
-		protoNum = 58 // ProtocolIPv6ICMP
+		protoNum = protocolIPv6ICMP
 	} else {
 		netProto = "ip4:icmp"
 		udpProto = "udp4"
 		listenAddr = "0.0.0.0"
 		echoType = ipv4.ICMPTypeEcho
 		replyType = ipv4.ICMPTypeEchoReply
-		protoNum = 1 // ProtocolICMP
+		protoNum = protocolICMP
 	}
 
-	conn, err := icmp.ListenPacket(netProto, listenAddr)
 	isUDP := false
+	conn, err := icmp.ListenPacket(netProto, listenAddr)
 	if err != nil {
-		// Fallback to unprivileged UDP ICMP socket if raw socket creation fails (e.g. non-root)
+		// Fall back to an unprivileged datagram ICMP socket, available on Linux
+		// when net.ipv4.ping_group_range covers the process's group.
+		rawErr := err
 		conn, err = icmp.ListenPacket(udpProto, listenAddr)
 		if err != nil {
-			return nil, fmt.Errorf("failed to listen on ICMP socket (%s / %s): %w", netProto, udpProto, err)
+			return nil, fmt.Errorf("failed to listen on ICMP socket (%s: %v; %s: %w)",
+				netProto, rawErr, udpProto, err)
 		}
 		isUDP = true
 	}
-	defer conn.Close()
 
-	var dstAddr net.Addr
-	if isUDP {
-		dstAddr = &net.UDPAddr{IP: ip}
-	} else {
-		dstAddr = &net.IPAddr{IP: ip}
+	echoID, err := randomID()
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
 	}
 
-	id := os.Getpid() & 0xffff
+	s := &socket{
+		conn:      conn,
+		isUDP:     isUDP,
+		echoID:    echoID,
+		protoNum:  protoNum,
+		echoType:  echoType,
+		replyType: replyType,
+		pending:   make(map[uint16]*inflight),
+		done:      make(chan struct{}),
+	}
+
+	s.readerWG.Add(1)
+	go s.readLoop()
+
+	return s, nil
+}
+
+// randomID returns a random 16-bit ICMP echo identifier. A random value is used
+// rather than the process ID so that concurrent probers cannot collide.
+func randomID() (int, error) {
+	var b [2]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0, fmt.Errorf("failed to generate ICMP echo id: %w", err)
+	}
+	return int(binary.BigEndian.Uint16(b[:])), nil
+}
+
+// resolveTarget resolves a target address to a single IP address.
+func resolveTarget(ctx context.Context, address string) (net.IP, error) {
+	if ip := net.ParseIP(address); ip != nil {
+		return ip, nil
+	}
+
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, address)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve target address %q: %w", address, err)
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("no addresses found for target %q", address)
+	}
+
+	return addrs[0].IP, nil
+}
+
+// PingTarget sends a burst of count ICMP echo requests to target and returns
+// the aggregated latency and loss statistics.
+//
+// Every reply is validated against the request it claims to answer by sequence
+// number, source address and a random payload token (plus echo ID on raw
+// sockets), so a reply from one target can never be recorded against another.
+func (p *Prober) PingTarget(ctx context.Context, target config.Target, count int, timeout time.Duration) (*ProbeResult, error) {
+	if count <= 0 {
+		return nil, errors.New("ping count must be greater than 0")
+	}
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+
+	ip, err := resolveTarget(ctx, target.Address)
+	if err != nil {
+		return nil, err
+	}
+
+	sock, err := p.socketFor(ip.To4() == nil)
+	if err != nil {
+		return nil, err
+	}
+
+	dstAddr := sock.destination(ip)
 	latencies := make([]time.Duration, 0, count)
-	pingsReceived := 0
 	startTime := time.Now().UTC()
 
-	for seq := 1; seq <= count; seq++ {
-		if seq > 1 {
-			time.Sleep(DefaultPingInterval)
+	for i := 0; i < count; i++ {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(DefaultPingInterval):
+			}
 		}
 
-		payload := []byte(fmt.Sprintf("smokeping-go-%d-%d", id, seq))
-		msg := icmp.Message{
-			Type: echoType,
-			Code: 0,
-			Body: &icmp.Echo{
-				ID:   id,
-				Seq:  seq,
-				Data: payload,
-			},
-		}
-
-		msgBytes, err := msg.Marshal(nil)
+		rtt, err := sock.sendEcho(ctx, dstAddr, ip, timeout)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if !errors.Is(err, errPingTimeout) && !errors.Is(err, net.ErrClosed) {
+				// A local failure to send is still counted as a lost packet, but
+				// unlike an unanswered request it signals a problem on this host
+				// rather than on the network, so it is worth surfacing. A closed
+				// socket just means the Prober is shutting down.
+				log.Printf("[Probe] Target %s: %v", target.ID, err)
+			}
+			// A request that went unanswered simply counts as lost.
 			continue
 		}
-
-		sendTime := time.Now()
-		_ = conn.SetWriteDeadline(sendTime.Add(timeout))
-		_, err = conn.WriteTo(msgBytes, dstAddr)
-		if err != nil {
-			continue
-		}
-
-		_ = conn.SetReadDeadline(sendTime.Add(timeout))
-		replyBuf := make([]byte, 1500)
-
-		for {
-			n, _, err := conn.ReadFrom(replyBuf)
-			if err != nil {
-				// Reading timed out or failed; packet considered lost
-				break
-			}
-			rtt := time.Since(sendTime)
-
-			rm, err := icmp.ParseMessage(protoNum, replyBuf[:n])
-			if err != nil {
-				continue
-			}
-
-			if rm.Type != replyType {
-				continue
-			}
-
-			echoReply, ok := rm.Body.(*icmp.Echo)
-			if !ok {
-				continue
-			}
-
-			// Validate ID for raw sockets (kernel handles ID for unprivileged UDP ICMP sockets)
-			if !isUDP && echoReply.ID != id {
-				continue
-			}
-
-			if echoReply.Seq == seq {
-				latencies = append(latencies, rtt)
-				pingsReceived++
-				break
-			}
-		}
+		latencies = append(latencies, rtt)
 	}
 
 	sort.Slice(latencies, func(i, j int) bool {
 		return latencies[i] < latencies[j]
 	})
 
-	median := CalculateMedian(latencies)
-	lossRate := 0.0
-	if count > 0 {
-		lossRate = float64(count-pingsReceived) / float64(count)
-	}
-
 	return &ProbeResult{
 		TargetID:      target.ID,
 		Timestamp:     startTime,
 		PingsSent:     count,
-		PingsReceived: pingsReceived,
-		LossRate:      lossRate,
+		PingsReceived: len(latencies),
+		LossRate:      float64(count-len(latencies)) / float64(count),
 		Latencies:     latencies,
-		MedianLatency: median,
+		MedianLatency: CalculateMedian(latencies),
 	}, nil
+}
+
+// destination builds the address to send to, which differs between raw and
+// unprivileged datagram sockets.
+func (s *socket) destination(ip net.IP) net.Addr {
+	if s.isUDP {
+		return &net.UDPAddr{IP: ip}
+	}
+	return &net.IPAddr{IP: ip}
+}
+
+// errPingTimeout indicates no matching reply arrived within the timeout.
+var errPingTimeout = errors.New("ping timed out")
+
+// sendEcho sends a single echo request and waits for its matching reply.
+func (s *socket) sendEcho(ctx context.Context, dst net.Addr, dstIP net.IP, timeout time.Duration) (time.Duration, error) {
+	var token [tokenLen]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return 0, fmt.Errorf("failed to generate ping token: %w", err)
+	}
+
+	payload := make([]byte, payloadSize)
+	copy(payload, token[:])
+
+	seq, entry := s.register(dstIP, token)
+
+	msg := icmp.Message{
+		Type: s.echoType,
+		Code: 0,
+		Body: &icmp.Echo{
+			ID:   s.echoID,
+			Seq:  int(seq),
+			Data: payload,
+		},
+	}
+
+	// A nil pseudo-header leaves the ICMPv6 checksum to the kernel, which is
+	// correct for both raw and unprivileged sockets on Linux.
+	msgBytes, err := msg.Marshal(nil)
+	if err != nil {
+		s.forget(seq, entry)
+		return 0, fmt.Errorf("failed to marshal echo request: %w", err)
+	}
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	// sendAt stays on this goroutine's stack: it is never shared with the
+	// reader, which reports only the receive time.
+	sendAt := time.Now()
+	if _, err := s.conn.WriteTo(msgBytes, dst); err != nil {
+		s.forget(seq, entry)
+		return 0, fmt.Errorf("failed to send echo request: %w", err)
+	}
+
+	select {
+	case r := <-entry.ch:
+		return r.recvAt.Sub(sendAt), nil
+	case <-timer.C:
+		s.forget(seq, entry)
+		return 0, errPingTimeout
+	case <-ctx.Done():
+		s.forget(seq, entry)
+		return 0, ctx.Err()
+	case <-s.done:
+		s.forget(seq, entry)
+		return 0, net.ErrClosed
+	}
 }
 
 // EngineConfig holds operational parameters for the orchestration engine.
 type EngineConfig struct {
-	Interval   time.Duration
-	PingCount  int
-	Timeout    time.Duration
+	Interval    time.Duration
+	PingCount   int
+	Timeout     time.Duration
 	WorkerCount int
 }
 
@@ -210,6 +673,7 @@ type EngineConfig struct {
 type Engine struct {
 	cfg       EngineConfig
 	targets   []config.Target
+	prober    *Prober
 	resultsCh chan ProbeResult
 }
 
@@ -233,6 +697,7 @@ func NewEngine(cfg EngineConfig, targets []config.Target) *Engine {
 	return &Engine{
 		cfg:       cfg,
 		targets:   targets,
+		prober:    NewProber(),
 		resultsCh: make(chan ProbeResult, bufferSize),
 	}
 }
@@ -245,6 +710,7 @@ func (e *Engine) Results() <-chan ProbeResult {
 // Start runs the periodic target probing loop until context cancellation.
 func (e *Engine) Start(ctx context.Context) error {
 	defer close(e.resultsCh)
+	defer e.prober.Close()
 
 	if len(e.targets) == 0 {
 		return errors.New("no targets configured for probing engine")
@@ -292,8 +758,16 @@ func (e *Engine) executeSweep(ctx context.Context) {
 				default:
 				}
 
-				res, err := PingTarget(target, e.cfg.PingCount, e.cfg.Timeout)
+				res, err := e.prober.PingTarget(ctx, target, e.cfg.PingCount, e.cfg.Timeout)
 				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					// The probe could not be performed at all (for example the
+					// address failed to resolve or no socket was available).
+					// Report it as fully lost, but log the cause so it is not
+					// silently indistinguishable from real packet loss.
+					log.Printf("[Probe Error] Target %s (%s): %v", target.ID, target.Address, err)
 					res = &ProbeResult{
 						TargetID:      target.ID,
 						Timestamp:     time.Now().UTC(),
