@@ -55,12 +55,15 @@ func main() {
 
 	// 4. Initialize ICMP Probe Engine
 	engineCfg := probe.EngineConfig{
-		Interval:    cfg.Global.Interval,
-		PingCount:   cfg.Global.PingCount,
-		Timeout:     2 * time.Second,
-		WorkerCount: 10,
+		Interval:     cfg.Global.Interval,
+		PingCount:    cfg.Global.PingCount,
+		Timeout:      2 * time.Second,
+		WorkerCount:  10,
+		PingInterval: probe.DefaultPingInterval,
 	}
 	engine := probe.NewEngine(engineCfg, cfg.Targets)
+	log.Printf("[Probe Engine] Burst of %d pings takes at most %v per target",
+		cfg.Global.PingCount, engineCfg.BurstOptions().MaxBurstDuration())
 
 	// Launch Engine Probing Loop
 	wg.Add(1)

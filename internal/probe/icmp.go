@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 
@@ -48,6 +48,11 @@ const (
 	// Caching a failure forever would permanently wedge the daemon after a
 	// single transient error, while retrying on every ping would flood the log.
 	socketRetryInterval = 5 * time.Minute
+
+	// sweepWarnFraction is the share of the probe interval a sweep may occupy
+	// before it is reported as running late. A sweep that approaches the interval
+	// is about to start dropping samples, so it is worth warning before it does.
+	sweepWarnFraction = 0.8
 )
 
 // ProbeResult contains the statistical results of a ping burst for a target.
@@ -76,8 +81,8 @@ func CalculateMedian(latencies []time.Duration) time.Duration {
 
 // reply carries the arrival time of a matched echo reply back to the goroutine
 // waiting on it. Only the receive timestamp is shared: the send timestamp stays
-// on the sender's stack, which keeps it out of memory shared with the reader
-// goroutine and yields a more accurate round-trip time.
+// with the sending goroutine (in pendingPing), which keeps it out of memory the
+// reader touches and yields a more accurate round-trip time.
 type reply struct {
 	recvAt time.Time
 }
@@ -523,19 +528,67 @@ func resolveTarget(ctx context.Context, address string) (net.IP, error) {
 	return addrs[0].IP, nil
 }
 
-// PingTarget sends a burst of count ICMP echo requests to target and returns
-// the aggregated latency and loss statistics.
+// BurstOptions configures a single ping burst.
+type BurstOptions struct {
+	// Count is the number of echo requests to send.
+	Count int
+	// Timeout bounds how long to wait for each individual reply, measured from
+	// that request's own send time rather than from the start of the burst.
+	Timeout time.Duration
+	// PingInterval is the delay between successive sends within the burst.
+	// Spacing the requests avoids measuring the queueing behaviour of a packet
+	// train instead of the steady-state latency.
+	PingInterval time.Duration
+}
+
+func (o BurstOptions) withDefaults() BurstOptions {
+	if o.Timeout <= 0 {
+		o.Timeout = 2 * time.Second
+	}
+	if o.PingInterval <= 0 {
+		o.PingInterval = DefaultPingInterval
+	}
+	return o
+}
+
+// MaxBurstDuration reports the longest a burst can take: the time spent sending
+// plus the final request's timeout.
+//
+// Because requests are pipelined rather than sent one at a time and waited on
+// individually, this grows with Count*PingInterval instead of Count*Timeout. For
+// the default 20 pings at 100ms with a 2s timeout that is about 3.9s, where a
+// send-then-wait loop against a target that never answers would take 42s.
+func (o BurstOptions) MaxBurstDuration() time.Duration {
+	o = o.withDefaults()
+	if o.Count <= 1 {
+		return o.Timeout
+	}
+	return time.Duration(o.Count-1)*o.PingInterval + o.Timeout
+}
+
+// pendingPing is a request that has been sent and is awaiting its reply.
+type pendingPing struct {
+	seq    uint16
+	entry  *inflight
+	sendAt time.Time
+}
+
+// PingTarget sends a burst of echo requests to target and returns the aggregated
+// latency and loss statistics.
+//
+// The burst is pipelined: every request is sent up front, spaced by
+// PingInterval, and replies are collected afterwards. No send ever waits on a
+// reply, so a lost or slow packet delays neither the rest of the burst nor the
+// sweep it belongs to.
 //
 // Every reply is validated against the request it claims to answer by sequence
 // number, source address and a random payload token (plus echo ID on raw
 // sockets), so a reply from one target can never be recorded against another.
-func (p *Prober) PingTarget(ctx context.Context, target config.Target, count int, timeout time.Duration) (*ProbeResult, error) {
-	if count <= 0 {
+func (p *Prober) PingTarget(ctx context.Context, target config.Target, opts BurstOptions) (*ProbeResult, error) {
+	if opts.Count <= 0 {
 		return nil, errors.New("ping count must be greater than 0")
 	}
-	if timeout <= 0 {
-		timeout = 2 * time.Second
-	}
+	opts = opts.withDefaults()
 
 	ip, err := resolveTarget(ctx, target.Address)
 	if err != nil {
@@ -548,46 +601,71 @@ func (p *Prober) PingTarget(ctx context.Context, target config.Target, count int
 	}
 
 	dstAddr := sock.destination(ip)
-	latencies := make([]time.Duration, 0, count)
 	startTime := time.Now().UTC()
 
-	for i := 0; i < count; i++ {
+	// Phase 1: send the whole burst. Because sends are not interleaved with
+	// waits, the spacing between requests stays uniform even when replies are
+	// slow, which makes the samples more comparable than a send-then-wait loop.
+	sent := make([]*pendingPing, 0, opts.Count)
+
+	// Abandoning a burst early (on shutdown, say) must not leave registrations
+	// behind on the shared socket, which outlives this call. forget matches by
+	// identity, so releasing entries that were already matched or released is
+	// harmless.
+	defer func() {
+		for _, pp := range sent {
+			sock.forget(pp.seq, pp.entry)
+		}
+	}()
+
+	for i := 0; i < opts.Count; i++ {
 		if i > 0 {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(DefaultPingInterval):
+			case <-time.After(opts.PingInterval):
 			}
 		}
 
-		rtt, err := sock.sendEcho(ctx, dstAddr, ip, timeout)
+		pp, err := sock.sendEcho(dstAddr, ip)
+		if err != nil {
+			if !errors.Is(err, net.ErrClosed) {
+				// A local failure to send counts as a lost packet, but unlike an
+				// unanswered request it points at a problem on this host rather
+				// than on the network, so it is worth surfacing. A closed socket
+				// just means the Prober is shutting down.
+				log.Printf("[Probe] Target %s: %v", target.ID, err)
+			}
+			continue
+		}
+		sent = append(sent, pp)
+	}
+
+	// Phase 2: collect the replies. Every request carries the same timeout and
+	// they were sent in order, so their deadlines are already ascending and can
+	// be awaited one after another without ever overshooting one of them. The
+	// burst therefore completes within MaxBurstDuration.
+	latencies := make([]time.Duration, 0, len(sent))
+	for _, pp := range sent {
+		rtt, err := sock.awaitReply(ctx, pp, pp.sendAt.Add(opts.Timeout))
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if !errors.Is(err, errPingTimeout) && !errors.Is(err, net.ErrClosed) {
-				// A local failure to send is still counted as a lost packet, but
-				// unlike an unanswered request it signals a problem on this host
-				// rather than on the network, so it is worth surfacing. A closed
-				// socket just means the Prober is shutting down.
-				log.Printf("[Probe] Target %s: %v", target.ID, err)
-			}
-			// A request that went unanswered simply counts as lost.
+			// An unanswered request (errPingTimeout) simply counts as lost.
 			continue
 		}
 		latencies = append(latencies, rtt)
 	}
 
-	sort.Slice(latencies, func(i, j int) bool {
-		return latencies[i] < latencies[j]
-	})
+	slices.Sort(latencies)
 
 	return &ProbeResult{
 		TargetID:      target.ID,
 		Timestamp:     startTime,
-		PingsSent:     count,
+		PingsSent:     opts.Count,
 		PingsReceived: len(latencies),
-		LossRate:      float64(count-len(latencies)) / float64(count),
+		LossRate:      float64(opts.Count-len(latencies)) / float64(opts.Count),
 		Latencies:     latencies,
 		MedianLatency: CalculateMedian(latencies),
 	}, nil
@@ -605,11 +683,13 @@ func (s *socket) destination(ip net.IP) net.Addr {
 // errPingTimeout indicates no matching reply arrived within the timeout.
 var errPingTimeout = errors.New("ping timed out")
 
-// sendEcho sends a single echo request and waits for its matching reply.
-func (s *socket) sendEcho(ctx context.Context, dst net.Addr, dstIP net.IP, timeout time.Duration) (time.Duration, error) {
+// sendEcho registers and transmits a single echo request without waiting for the
+// reply. The returned pendingPing is passed to awaitReply once the whole burst
+// has been sent.
+func (s *socket) sendEcho(dst net.Addr, dstIP net.IP) (*pendingPing, error) {
 	var token [tokenLen]byte
 	if _, err := rand.Read(token[:]); err != nil {
-		return 0, fmt.Errorf("failed to generate ping token: %w", err)
+		return nil, fmt.Errorf("failed to generate ping token: %w", err)
 	}
 
 	payload := make([]byte, payloadSize)
@@ -632,31 +712,51 @@ func (s *socket) sendEcho(ctx context.Context, dst net.Addr, dstIP net.IP, timeo
 	msgBytes, err := msg.Marshal(nil)
 	if err != nil {
 		s.forget(seq, entry)
-		return 0, fmt.Errorf("failed to marshal echo request: %w", err)
+		return nil, fmt.Errorf("failed to marshal echo request: %w", err)
 	}
 
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-
-	// sendAt stays on this goroutine's stack: it is never shared with the
-	// reader, which reports only the receive time.
+	// sendAt stays out of the shared inflight entry: the reader reports only the
+	// receive time, so the send time is never accessed by another goroutine.
 	sendAt := time.Now()
 	if _, err := s.conn.WriteTo(msgBytes, dst); err != nil {
 		s.forget(seq, entry)
-		return 0, fmt.Errorf("failed to send echo request: %w", err)
+		return nil, fmt.Errorf("failed to send echo request: %w", err)
 	}
 
+	return &pendingPing{seq: seq, entry: entry, sendAt: sendAt}, nil
+}
+
+// awaitReply waits for the reply to an already-sent request until deadline.
+//
+// Because deadlines across a burst are strictly ascending (equal timeouts
+// applied to sends made in order), awaiting requests one after another never
+// overshoots a later request's deadline, and the reader parks each reply in its
+// own buffered channel, so nothing is lost while an earlier request is awaited.
+func (s *socket) awaitReply(ctx context.Context, pp *pendingPing, deadline time.Time) (time.Duration, error) {
+	// With a pipelined burst this reply may already have arrived while an earlier
+	// request was being awaited. Take it before entering the select below, where
+	// an already-cancelled context would otherwise be chosen at random in
+	// preference to a reply that did arrive in time.
 	select {
-	case r := <-entry.ch:
-		return r.recvAt.Sub(sendAt), nil
+	case r := <-pp.entry.ch:
+		return r.recvAt.Sub(pp.sendAt), nil
+	default:
+	}
+
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+
+	select {
+	case r := <-pp.entry.ch:
+		return r.recvAt.Sub(pp.sendAt), nil
 	case <-timer.C:
-		s.forget(seq, entry)
+		s.forget(pp.seq, pp.entry)
 		return 0, errPingTimeout
 	case <-ctx.Done():
-		s.forget(seq, entry)
+		s.forget(pp.seq, pp.entry)
 		return 0, ctx.Err()
 	case <-s.done:
-		s.forget(seq, entry)
+		s.forget(pp.seq, pp.entry)
 		return 0, net.ErrClosed
 	}
 }
@@ -667,6 +767,54 @@ type EngineConfig struct {
 	PingCount   int
 	Timeout     time.Duration
 	WorkerCount int
+	// PingInterval is the spacing between echo requests within a burst. It
+	// defaults to DefaultPingInterval.
+	PingInterval time.Duration
+	// SweepDeadline bounds a single sweep. Workers are cancelled once it
+	// elapses, so a pathological target cannot stall the probe loop
+	// indefinitely. When zero a deadline is derived from the burst duration and
+	// the probe interval.
+	SweepDeadline time.Duration
+}
+
+// BurstOptions returns the per-burst settings implied by this configuration.
+func (c EngineConfig) BurstOptions() BurstOptions {
+	return BurstOptions{
+		Count:        c.PingCount,
+		Timeout:      c.Timeout,
+		PingInterval: c.PingInterval,
+	}
+}
+
+// sweepDeadline returns the bound to apply to a single sweep over targetCount
+// targets.
+//
+// A sweep needs at least one full burst to complete, plus a little slack for
+// scheduling and DNS. The probe interval is not itself a safe bound: with fewer
+// workers than targets a sweep legitimately takes several burst durations, so
+// cutting it off at the interval would truncate valid work.
+func (c EngineConfig) sweepDeadline(targetCount int) time.Duration {
+	if c.SweepDeadline > 0 {
+		return c.SweepDeadline
+	}
+
+	burst := c.BurstOptions().MaxBurstDuration()
+
+	// Allow every batch of targets a worker has to work through to complete.
+	batches := 1
+	if c.WorkerCount > 0 && targetCount > 0 {
+		batches = (targetCount + c.WorkerCount - 1) / c.WorkerCount
+	}
+	if batches < 1 {
+		batches = 1
+	}
+
+	deadline := time.Duration(batches)*burst + burst/2
+	if c.Interval > 0 && deadline < c.Interval {
+		// Never cut a sweep short before the next one is due.
+		deadline = c.Interval
+	}
+	return deadline
 }
 
 // Engine orchestrates parallel ping probes across multiple targets periodically.
@@ -687,6 +835,9 @@ func NewEngine(cfg EngineConfig, targets []config.Target) *Engine {
 	}
 	if cfg.PingCount <= 0 {
 		cfg.PingCount = 20
+	}
+	if cfg.PingInterval <= 0 {
+		cfg.PingInterval = DefaultPingInterval
 	}
 
 	bufferSize := len(targets) * 2
@@ -716,6 +867,13 @@ func (e *Engine) Start(ctx context.Context) error {
 		return errors.New("no targets configured for probing engine")
 	}
 
+	if burst := e.cfg.BurstOptions().MaxBurstDuration(); e.cfg.Interval > 0 && burst > e.cfg.Interval {
+		// Sample spacing cannot be honoured if a single burst outlives the
+		// interval, and time.Ticker drops ticks silently, so say so up front.
+		log.Printf("[Probe Engine] Warning: a burst can take up to %v, which exceeds the probe interval of %v; "+
+			"reduce ping_count or the ping interval, or raise the probe interval", burst, e.cfg.Interval)
+	}
+
 	// Trigger initial sweep immediately
 	e.executeSweep(ctx)
 
@@ -732,8 +890,17 @@ func (e *Engine) Start(ctx context.Context) error {
 	}
 }
 
-// executeSweep dispatches ping tasks across a worker pool for all configured targets.
-func (e *Engine) executeSweep(ctx context.Context) {
+// executeSweep dispatches ping tasks across a worker pool for all configured
+// targets. It is bounded by a deadline so that no sweep can stall the probe loop
+// indefinitely, and it reports when a sweep runs long enough to threaten the
+// configured sample spacing.
+func (e *Engine) executeSweep(parent context.Context) {
+	deadline := e.cfg.sweepDeadline(len(e.targets))
+	ctx, cancel := context.WithTimeout(parent, deadline)
+	defer cancel()
+
+	start := time.Now()
+
 	targetChan := make(chan config.Target, len(e.targets))
 	for _, t := range e.targets {
 		targetChan <- t
@@ -758,10 +925,20 @@ func (e *Engine) executeSweep(ctx context.Context) {
 				default:
 				}
 
-				res, err := e.prober.PingTarget(ctx, target, e.cfg.PingCount, e.cfg.Timeout)
+				res, err := e.prober.PingTarget(ctx, target, e.cfg.BurstOptions())
 				if err != nil {
-					if ctx.Err() != nil {
+					if parent.Err() != nil {
+						// Shutting down: drop the partial result silently.
 						return
+					}
+					if errors.Is(err, context.DeadlineExceeded) {
+						// Our own sweep deadline cut the burst short. That is an
+						// operator or configuration problem, not a network event,
+						// so drop the sample rather than recording a fabricated
+						// outage. executeSweep warns about the overrun.
+						log.Printf("[Probe] Target %s (%s): sweep deadline elapsed before the burst finished",
+							target.ID, target.Address)
+						continue
 					}
 					// The probe could not be performed at all (for example the
 					// address failed to resolve or no socket was available).
@@ -780,7 +957,7 @@ func (e *Engine) executeSweep(ctx context.Context) {
 				}
 
 				select {
-				case <-ctx.Done():
+				case <-parent.Done():
 					return
 				case e.resultsCh <- *res:
 				}
@@ -789,4 +966,18 @@ func (e *Engine) executeSweep(ctx context.Context) {
 	}
 
 	wg.Wait()
+
+	elapsed := time.Since(start)
+	switch {
+	case parent.Err() != nil:
+		// Cancelled during shutdown; a short sweep is expected.
+	case ctx.Err() != nil:
+		log.Printf("[Probe Engine] Warning: sweep hit its %v deadline after %v and was cut short", deadline, elapsed)
+	case e.cfg.Interval > 0 && elapsed > e.cfg.Interval:
+		log.Printf("[Probe Engine] Warning: sweep took %v, longer than the probe interval of %v; "+
+			"samples will be spaced unevenly because ticks are being missed", elapsed, e.cfg.Interval)
+	case e.cfg.Interval > 0 && elapsed > time.Duration(float64(e.cfg.Interval)*sweepWarnFraction):
+		log.Printf("[Probe Engine] Warning: sweep took %v, over %.0f%% of the probe interval of %v",
+			elapsed, sweepWarnFraction*100, e.cfg.Interval)
+	}
 }

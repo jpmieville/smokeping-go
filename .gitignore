@@ -1,0 +1,38 @@
+# Compiled binary produced by `go build -o smokeping ./cmd/smokeping`.
+#
+# The leading slash anchors this to the repository root. Without it, the pattern
+# would also match the `cmd/smokeping/` source directory, silently hiding
+# cmd/smokeping/main.go from git.
+/smokeping
+
+# Runtime BBolt databases at the repository root, including alternate paths
+# passed via the -db flag. Root-anchored so a checked-in test fixture such as
+# internal/config/testdata/example.db is still addable.
+/*.db
+
+# Go build and test artefacts.
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+
+# Coverage and profile output at the repository root. Root-anchored for the same
+# reason as the database files above.
+/*.out
+/coverage.html
+
+# Go workspace files, which are local to a developer's machine.
+go.work
+go.work.sum
+
+# Dependency directory (only present when vendoring).
+/vendor/
+
+# Editor and OS noise.
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store

@@ -2,6 +2,7 @@ package probe_test
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -72,8 +73,52 @@ func TestPingTargetRejectsInvalidCount(t *testing.T) {
 	p := probe.NewProber()
 	defer p.Close()
 
-	if _, err := p.PingTarget(context.Background(), config.Target{ID: "x", Address: "127.0.0.1"}, 0, time.Second); err == nil {
+	opts := probe.BurstOptions{Count: 0, Timeout: time.Second}
+	if _, err := p.PingTarget(context.Background(), config.Target{ID: "x", Address: "127.0.0.1"}, opts); err == nil {
 		t.Error("expected an error for a ping count of 0")
+	}
+}
+
+// TestMaxBurstDuration pins the property this pipelining exists for: burst time
+// grows with the send spacing, not with count*timeout. A send-then-wait loop
+// against a target that never answers took count*timeout (42s at the defaults).
+func TestMaxBurstDuration(t *testing.T) {
+	tests := []struct {
+		name string
+		opts probe.BurstOptions
+		want time.Duration
+	}{
+		{
+			name: "defaults for 20 pings",
+			opts: probe.BurstOptions{Count: 20, Timeout: 2 * time.Second, PingInterval: 100 * time.Millisecond},
+			// 19 gaps of 100ms plus the last request's 2s timeout.
+			want: 3900 * time.Millisecond,
+		},
+		{
+			name: "single ping is just the timeout",
+			opts: probe.BurstOptions{Count: 1, Timeout: 2 * time.Second, PingInterval: 100 * time.Millisecond},
+			want: 2 * time.Second,
+		},
+		{
+			name: "zero values fall back to defaults",
+			opts: probe.BurstOptions{Count: 1},
+			want: 2 * time.Second,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.opts.MaxBurstDuration(); got != tt.want {
+				t.Errorf("expected %v, got %v", tt.want, got)
+			}
+		})
+	}
+
+	// The whole point: 20 pings at a 2s timeout must not approach 40s.
+	serial := 20 * 2 * time.Second
+	pipelined := probe.BurstOptions{Count: 20, Timeout: 2 * time.Second}.MaxBurstDuration()
+	if pipelined >= serial/4 {
+		t.Errorf("pipelined burst %v is not substantially shorter than the serial %v", pipelined, serial)
 	}
 }
 
@@ -92,7 +137,8 @@ func TestPingTargetUnresolvableAddress(t *testing.T) {
 
 	// A resolution failure must surface as an error rather than being silently
 	// reported as ordinary packet loss.
-	if _, err := p.PingTarget(ctx, target, 1, 500*time.Millisecond); err == nil {
+	opts := probe.BurstOptions{Count: 1, Timeout: 500 * time.Millisecond}
+	if _, err := p.PingTarget(ctx, target, opts); err == nil {
 		t.Error("expected an error for an unresolvable address")
 	}
 }
@@ -126,11 +172,13 @@ func TestPingLoopbackNoCrossTalk(t *testing.T) {
 	results := make([]*probe.ProbeResult, len(targets))
 	errs := make([]error, len(targets))
 
+	opts := probe.BurstOptions{Count: 4, Timeout: 2 * time.Second, PingInterval: 20 * time.Millisecond}
+
 	for i, target := range targets {
 		wg.Add(1)
 		go func(i int, target config.Target) {
 			defer wg.Done()
-			results[i], errs[i] = p.PingTarget(ctx, target, 4, 2*time.Second)
+			results[i], errs[i] = p.PingTarget(ctx, target, opts)
 		}(i, target)
 	}
 	wg.Wait()
@@ -190,17 +238,27 @@ func TestPingTargetUnreachableReportsFullLoss(t *testing.T) {
 	// Probe a responsive and an unresponsive target concurrently. Under the old
 	// per-burst-socket design the unresponsive target could absorb the
 	// loopback's replies and appear healthy.
+	opts := probe.BurstOptions{Count: 3, Timeout: time.Second, PingInterval: 20 * time.Millisecond}
+
+	start := time.Now()
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		loopback, loopbackErr = p.PingTarget(ctx, config.Target{ID: "loop", Address: "127.0.0.1"}, 3, time.Second)
+		loopback, loopbackErr = p.PingTarget(ctx, config.Target{ID: "loop", Address: "127.0.0.1"}, opts)
 	}()
 	go func() {
 		defer wg.Done()
 		// TEST-NET-1 (RFC 5737) is reserved for documentation and must not answer.
-		dark, darkErr = p.PingTarget(ctx, config.Target{ID: "dark", Address: "192.0.2.254"}, 3, time.Second)
+		dark, darkErr = p.PingTarget(ctx, config.Target{ID: "dark", Address: "192.0.2.254"}, opts)
 	}()
 	wg.Wait()
+	elapsed := time.Since(start)
+
+	// The unresponsive burst must cost roughly one timeout, not three. With the
+	// old send-then-wait loop this took count*timeout.
+	if limit := opts.MaxBurstDuration() + 2*time.Second; elapsed > limit {
+		t.Errorf("burst of fully-lost pings took %v, expected under %v (not pipelined?)", elapsed, limit)
+	}
 
 	if loopbackErr != nil {
 		t.Fatalf("loopback probe failed: %v", loopbackErr)
@@ -236,8 +294,46 @@ func TestProberCloseIsIdempotent(t *testing.T) {
 	if !icmpAvailable(t) {
 		return
 	}
-	if _, err := p.PingTarget(context.Background(), config.Target{ID: "x", Address: "127.0.0.1"}, 1, time.Second); err == nil {
+	opts := probe.BurstOptions{Count: 1, Timeout: time.Second}
+	if _, err := p.PingTarget(context.Background(), config.Target{ID: "x", Address: "127.0.0.1"}, opts); err == nil {
 		t.Error("expected an error when probing a closed Prober")
+	}
+}
+
+// TestPingTargetContextCancellationIsPrompt checks that cancelling the context
+// aborts a burst quickly instead of running to completion. This is what keeps
+// SIGTERM from hanging shutdown for the length of a burst.
+func TestPingTargetContextCancellationIsPrompt(t *testing.T) {
+	if !icmpAvailable(t) {
+		t.Skip("no ICMP socket available (needs CAP_NET_RAW or ping_group_range)")
+	}
+
+	p := probe.NewProber()
+	defer p.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+
+	// A long burst against an unresponsive target: without context propagation
+	// this would take many seconds.
+	opts := probe.BurstOptions{Count: 50, Timeout: 5 * time.Second, PingInterval: 100 * time.Millisecond}
+
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+
+	start := time.Now()
+	_, err := p.PingTarget(ctx, config.Target{ID: "dark", Address: "192.0.2.254"}, opts)
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Error("expected a context error when the burst is cancelled")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("expected context.Canceled, got %v", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Errorf("cancellation took %v; it should abort the burst promptly", elapsed)
 	}
 }
 
@@ -260,10 +356,11 @@ func TestEngineOrchestration(t *testing.T) {
 	}
 
 	cfg := probe.EngineConfig{
-		Interval:    500 * time.Millisecond,
-		PingCount:   2,
-		Timeout:     200 * time.Millisecond,
-		WorkerCount: 2,
+		Interval:     500 * time.Millisecond,
+		PingCount:    2,
+		Timeout:      200 * time.Millisecond,
+		WorkerCount:  2,
+		PingInterval: 20 * time.Millisecond,
 	}
 
 	engine := probe.NewEngine(cfg, targets)

@@ -7,6 +7,9 @@ A lightweight, high-performance, pure-Go clone of SmokePing designed for network
 ## ✨ Features
 
 - **ICMP Probe Engine**: Sends ICMP Echo Request bursts across IPv4 (`ip4:icmp`) and IPv6 (`ip6:ipv6-icmp`) with unprivileged UDP fallback (`udp4`/`udp6`).
+- **Verified Reply Matching**: One shared socket per address family with a single demultiplexing reader. Every reply is matched to the exact request it answers by globally unique sequence number, source address and a random payload token (plus echo ID on raw sockets), so one target's latency can never be recorded against another.
+- **Pipelined Bursts**: All echo requests in a burst are sent up front and replies collected afterwards, so a burst costs about `(count-1) x spacing + timeout` — roughly **3.9s** at the defaults (20 pings, 100ms spacing, 2s timeout) rather than the **~42s** a send-then-wait-per-ping loop takes when a target stops answering. The 100ms send spacing is currently fixed at `probe.DefaultPingInterval` and is not yet exposed in `config.yaml`.
+- **Bounded Sweeps**: Each sweep runs under a deadline and is cancelled promptly on shutdown, and the engine warns when a sweep approaches the probe interval (at which point samples would be spaced unevenly).
 - **Concurrent Worker Pool**: Parallel probing across configured targets with zero system overload.
 - **Embedded Time-Series Storage**: Uses **BBolt** key-value storage (`go.etcd.io/bbolt`) with lexicographically sortable timestamp keys for fast range scans.
 - **Hourly RRA Downsampling**: Automatic background consolidation of 1-minute raw data into hourly Round Robin Archives.
@@ -30,19 +33,21 @@ smokeping-go/
 ├── go.mod                    # Go module dependencies
 ├── internal/
 │   ├── config/
-│   │   ├── config.go         # Config structs & YAML parser
-│   │   └── config_test.go    # Config unit tests
+│   │   ├── config.go                  # Config structs & YAML parser
+│   │   └── config_test.go             # Config unit tests
 │   ├── probe/
-│   │   ├── icmp.go           # ICMP packet builder, burst engine & worker pool
-│   │   └── icmp_test.go      # Probe & median calculation unit tests
+│   │   ├── icmp.go                    # Shared-socket prober, reply demux, burst engine & worker pool
+│   │   ├── icmp_test.go               # Prober API, loopback & engine tests
+│   │   ├── dispatch_internal_test.go  # Reply-matching matrix (no socket privileges needed)
+│   │   └── sweep_internal_test.go     # Sweep deadline & burst cleanup tests
 │   ├── storage/
-│   │   ├── bbolt.go          # BBolt database storage & RRA consolidation
-│   │   └── bbolt_test.go     # Storage & purge unit tests
+│   │   ├── bbolt.go                   # BBolt database storage & RRA consolidation
+│   │   └── bbolt_test.go              # Storage & purge unit tests
 │   └── web/
-│       ├── server.go         # HTTP Web API router & static handler
-│       ├── server_test.go    # HTTP endpoint unit tests
+│       ├── server.go                  # HTTP Web API router & static handler
+│       ├── server_test.go             # HTTP endpoint unit tests
 │       └── static/
-│           └── index.html    # Modern uPlot dark mode web interface
+│           └── index.html             # Modern uPlot dark mode web interface
 └── README.md
 ```
 
@@ -128,8 +133,20 @@ Run the unit test suite across all packages:
 go test -v ./...
 ```
 
+The probe engine and web server are concurrent, so prefer running with the race
+detector enabled — this is what catches reply-matching and shutdown races:
+
+```bash
+go test -race ./...
+```
+
+Tests that need to send real ICMP packets skip automatically when neither a raw
+socket (`CAP_NET_RAW`) nor an unprivileged ICMP socket
+(`net.ipv4.ping_group_range`) is available, so the suite passes unprivileged and
+in containers.
+
 ---
 
 ## 📄 License
 
-Distributed under the MIT License.
+Distributed under the MIT License. See [LICENSE](LICENSE) for the full text.

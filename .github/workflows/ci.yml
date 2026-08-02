@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Cancel superseded runs on the same ref to save runner minutes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    # The default Linux shell is `bash -e {0}`, which does NOT set pipefail. Any
+    # step piping into `tee` would then report the exit status of `tee` and pass
+    # even when the command before it failed. `shell: bash` uses
+    # `bash --noprofile --norc -eo pipefail {0}` instead.
+    shell: bash
+
+jobs:
+  build:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          # Track the toolchain declared in go.mod so CI cannot drift from local
+          # development. Note that go.mod pins a full patch version, so this
+          # pins CI to exactly that release.
+          go-version-file: go.mod
+
+      - name: Report Go version
+        run: go version
+
+      # The compiled binary and the runtime database were tracked in git at one
+      # point. Committing a ~10MB binary on every build bloats history and
+      # produces spurious diffs, so fail loudly if either comes back.
+      - name: Ensure build artefacts are not committed
+        run: |
+          # Match the specific artefacts rather than all *.db files, so a
+          # deliberate test fixture under testdata/ remains committable.
+          if git ls-files | grep -E '^(smokeping|smokeping\.db)$'; then
+            echo "::error::The files listed above are build or runtime artefacts and must not be committed (see .gitignore)."
+            exit 1
+          fi
+          echo "No build artefacts are tracked."
+
+      - name: Verify module integrity
+        run: |
+          go mod download
+          go mod verify
+
+      - name: Check go.mod and go.sum are tidy
+        run: go mod tidy -diff
+
+      # gofmt -l exits 0 even when it lists unformatted files, so a bare
+      # `gofmt -l .` step would pass silently. Fail explicitly on any output.
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted="$(gofmt -l ./cmd ./internal)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::These files are not gofmt-clean:"
+            echo "$unformatted"
+            echo
+            gofmt -d ./cmd ./internal
+            exit 1
+          fi
+          echo "All files are gofmt-clean."
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build
+        run: go build ./...
+
+      # The probe suite skips any test needing to send real ICMP packets when
+      # neither a raw socket (CAP_NET_RAW) nor an unprivileged ICMP datagram
+      # socket is available. Widening ping_group_range lets those tests actually
+      # run, so the loopback, cross-talk and burst-timing coverage is exercised
+      # here instead of being silently skipped.
+      - name: Enable unprivileged ICMP sockets
+        run: |
+          echo "Before: $(cat /proc/sys/net/ipv4/ping_group_range)"
+          sudo sysctl -w net.ipv4.ping_group_range="0 2147483647"
+          echo "After:  $(cat /proc/sys/net/ipv4/ping_group_range)"
+
+      # The race detector is the check that matters most here: it is what
+      # surfaced the Server.Start/Shutdown race, and it guards the shared-socket
+      # prober's locking discipline. Running verbosely lets the next step verify
+      # which tests actually executed.
+      - name: Test with race detector
+        run: go test -race -count=1 -v -timeout 10m ./... 2>&1 | tee test-output.txt
+
+      # A green suite is not enough on its own: had ICMP sockets been
+      # unavailable, these tests would have skipped and the cross-talk,
+      # pipelining and leak coverage would be silently absent while CI stayed
+      # green. Assert that each one genuinely ran.
+      - name: Ensure ICMP tests actually ran
+        run: |
+          # The trailing space anchors the match, so a longer test name sharing
+          # this prefix cannot satisfy the check.
+          for test in \
+            TestPingLoopbackNoCrossTalk \
+            TestPingTargetUnreachableReportsFullLoss \
+            TestPingTargetContextCancellationIsPrompt \
+            TestAbandonedBurstLeavesNoPendingEntries \
+            TestEngineOrchestration
+          do
+            if ! grep -q -- "--- PASS: $test " test-output.txt; then
+              echo "::error::Expected $test to run and pass, but it did not. ICMP sockets may be unavailable on this runner."
+              grep -- "$test" test-output.txt || true
+              exit 1
+            fi
+            echo "OK: $test ran and passed."
+          done
+
+      - name: Upload test output
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-output
+          path: test-output.txt
+          if-no-files-found: ignore
+          retention-days: 7
